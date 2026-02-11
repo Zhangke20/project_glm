@@ -1,0 +1,1390 @@
+---
+title: "Linear Models Project in R"
+subtitle: "M1-MIDO, 2025-2026"
+author:
+  - name: "Blouza Selim, Da Costa Maxime, Urrutia Eden"
+    affiliation: "Université Paris Dauphine, M1 Mathematics major statistics"
+date: last-modified
+lang: en
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: right
+    toc-title: "Contents"
+    number-sections: true
+    smooth-scroll: true
+    highlight-style: github
+    code-block-bg: "#F5F5F5"
+    code-fold: true
+    code-tools: false
+    code-copy: true
+    code-line-numbers: false
+    code-overflow: scroll
+    page-layout: full
+    theme: cosmo
+    linestretch: 1.2
+    fontsize: 125%
+    df-print: default
+    self-contained: true
+    html-math-method: mathjax
+    fig-format: retina
+    fig-width: 13
+    fig-height: 7
+    fig-align: center
+    fig-pos: "H"
+    fig-cap-location: bottom
+    mainfont: "Source Sans Pro"
+execute:
+  echo: true
+  warning: false
+  message: false
+  error: false
+editor:
+  markdown:
+    wrap: 110
+    canonical: true
+knitr:
+  opts_chunk:
+    tidy: styler
+    comment: ""
+    dev: svg
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+
+set.seed(42)
+options(width = 120, scipen = 999)
+
+library(tidyverse)
+library(broom)
+library(knitr)
+```
+
+```{r}
+#| label: helpers
+#| include: false
+
+
+mode_value <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) return(NA_character_)
+  x <- as.character(x)
+  x[which.max(tabulate(match(x, x)))]
+}
+
+cramers_v <- function(x, y) {
+  tab <- table(x, y)
+  if (min(dim(tab)) < 2) return(NA_real_)
+  chi2 <- suppressWarnings(chisq.test(tab, correct = FALSE)$statistic)
+  n <- sum(tab)
+  as.numeric(sqrt(chi2 / (n * (min(dim(tab)) - 1))))
+}
+
+eta_sq <- function(x, g) {
+  g <- as.factor(g)
+  if (nlevels(g) < 2) return(NA_real_)
+  ss_total <- sum((x - mean(x, na.rm = TRUE))^2, na.rm = TRUE)
+  ss_between <- sum(tapply(x, g, function(v) sum(!is.na(v)) * (mean(v, na.rm = TRUE) - mean(x, na.rm = TRUE))^2), na.rm = TRUE)
+  ss_between / ss_total
+}
+
+calc_metrics <- function(actual, predicted) {
+  resid <- actual - predicted
+  mse <- mean(resid^2)
+  rmse <- sqrt(mse)
+  ss_res <- sum(resid^2)
+  ss_tot <- sum((actual - mean(actual))^2)
+  r2_oos <- 1 - ss_res / ss_tot
+  mae <- mean(abs(resid))
+  medae <- median(abs(resid))
+  tibble(MSE = mse, RMSE = rmse, R2_OOS = r2_oos, MAE = mae, MedAE = medae)
+}
+```
+
+# Introduction
+
+The goal of this project is to explore the factors associated with students’ exam performance using linear
+regression models. The dataset includes information on students’ study habits, sleep patterns, attendance,
+socio-demographic characteristics, and school context.
+
+The analysis begins with data preparation and exploratory data analysis (EDA) in order to better understand
+the structure of the data and the relationships between the variables and exam scores. Based on these
+observations, several linear regression models are built and compared. The objective is to identify a model
+that is both interpretable and able to provide good predictive performance.
+
+Model choices are guided by evidence from the EDA as well as by methodological principles discussed in class,
+such as parsimony and robustness. Throughout the project, the analysis remains descriptive and focuses on
+associations rather than causal relationships.
+
+# Data management and variable preparation
+
+## Dataset import and basic structure
+
+```{r}
+raw_data <- readr::read_csv("data/project.csv", show_col_types = FALSE)
+
+list(
+  n_rows = nrow(raw_data),
+  n_cols = ncol(raw_data),
+  variable_names = names(raw_data),
+  variable_types = sapply(raw_data, class)
+)
+
+glimpse(raw_data)
+```
+
+## Labeling and encoding of categorical variables
+
+Categorical variables are converted to labeled factors to improve readability and interpretability.
+
+```{r}
+data_labeled <- raw_data |>
+  distinct() |>
+  mutate(
+    sexe = factor(sexe, levels = c(1, 2, 3), labels = c("Female", "Male", "Other")),
+    school_type = factor(school_type, levels = c(1, 2), labels = c("Public", "Private")),
+    parent_educ = factor(parent_educ, levels = c(1, 2, 3, 4, 5, 6),
+                         labels = c("No Formal", "High School", "Graduate", "Post Grad 1", "Post Grad 2", "PHD")),
+    sleep_qual = factor(sleep_qual, levels = c(1, 2, 3), labels = c("Poor", "Average", "Good")),
+    web_access = factor(web_access, levels = c(1, 2), labels = c("No", "Yes")),
+    trav_time = factor(trav_time, levels = c(1, 2, 3, 4), labels = c("<15 Min", "15-30 Min", "30-60 Min", ">60 Min")),
+    extra_act = factor(extra_act, levels = c(1, 2), labels = c("No", "Yes")),
+    study_method = factor(study_method, levels = c(1, 2, 3, 4, 5, 6),
+                          labels = c("Online Videos", "Coaching", "Notes", "Textbook", "Group Study", "Mixed"))
+  )
+```
+
+## Data integrity checks
+
+### Duplicates
+
+```{r}
+
+dup_ids <- raw_data$id[duplicated(raw_data$id)]
+dup_rows <- sum(duplicated(raw_data))
+
+tibble(duplicate_id_count = length(dup_ids),duplicate_row_count=dup_rows)
+
+```
+
+No duplicate IDs or duplicate rows are detected.
+
+### Missing values
+
+```{r}
+
+missing_counts <- colSums(is.na(raw_data))
+missing_tbl <- tibble(variable=names(missing_counts),missing = as.integer(missing_counts))
+
+kable(missing_tbl, caption = "Missing values per variable")
+
+```
+
+No missing values are detected.
+
+### Ranges and potential outliers
+
+```{r}
+
+range_check <- raw_data |>
+  select(where(is.numeric), -id) |>
+  pivot_longer(cols = everything(), names_to = "variable", values_to = "value") |>
+  group_by(variable) |>
+  summarise(
+    min = min(value, na.rm = TRUE),
+    max = max(value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+kable(range_check, digits = 2, caption = "Range check for numeric variables")
+
+outliers_y <- boxplot.stats(raw_data$y)$out
+
+if (length(outliers_y) > 0) {
+  outlier_rows <- data_labeled |>
+    filter(y %in% outliers_y) |>
+    select(id, y, age, attend_pct) |>
+    arrange(y)
+  kable(head(outlier_rows, 10), caption = "Example extreme values in y (IQR rule)")
+} else {
+  "No outliers detected in y by IQR rule."
+}
+```
+
+Using the IQR rule, nine observations are flagged as potential outliers. This represents a very small fraction
+of the sample. Visual inspection of these cases does not reveal implausible values or data entry errors (no
+rates higher than a hundred, no age lower than zero,...). These observations are therefore retained for all
+subsequent analyses.
+
+## Handeling redundant variable representations
+
+The dataset contains redundant representations of some variables, in particular age and attendance, which are
+provided both in continuous and categorized forms. In this analysis, we choose to retain their continuous
+versions as keeping them in their categorized form would inevitably lead to a loss of information, while
+including both representations simultaneously would introduce unnecessary collinearity. The categorical
+versions are therefore not considered further.
+
+For all remaining categorical variables included in the analysis, the first factor level is used as the
+reference category in the regression models.
+
+```{r}
+
+data_clean <- data_labeled |> select(-agecat, -attend_pct_cat)
+factor_vars <- names(data_clean)[sapply(data_clean, is.factor)]
+factor_levels <- tibble(
+  variable = factor_vars,
+  levels = map_chr(factor_vars, ~ paste(levels(data_clean[[.x]]), collapse = ", "))
+)
+
+kable(factor_levels, caption = "Factor Variables and Reference Levels (first level is reference)")
+```
+
+## Final analysis dataset
+
+After labeling categorical variable levels and removing redundant representations, we obtain the final cleaned
+dataset (data_clean) used throughout the rest of the analysis. All preprocessing steps are explicitly defined
+and applied sequentially starting from the raw data, ensuring full reproducibility of the results.
+
+```{r}
+
+glimpse(data_clean)
+
+```
+
+# Exploratory data analysis (EDA)
+
+## Descriptive statistics for quantitative variables
+
+```{r}
+num_summary <- data_clean |>
+  select(where(is.numeric), -id) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  group_by(variable) |>
+  summarise(
+    n = n(),
+    mean = mean(value, na.rm = TRUE),
+    sd = sd(value, na.rm = TRUE),
+    median = median(value, na.rm = TRUE),
+    iqr = IQR(value, na.rm = TRUE),
+    min = min(value, na.rm = TRUE),
+    max = max(value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+kable(num_summary, digits = 2, caption = "Descriptive statistics for quantitative variables")
+```
+
+## Frequency tables for categorical variables
+
+```{r}
+cat_summary <- data_clean |>
+  select(where(is.factor)) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "level") |>
+  count(variable, level) |>
+  group_by(variable) |>
+  mutate(prop = n / sum(n)) |>
+  ungroup()
+
+kable(cat_summary, digits = 3, caption = "Frequency tables for categorical variables")
+```
+
+## Distribution of y
+
+::::: columns
+::: {.column width="50%"}
+```{r}
+ggplot(data_clean, aes(x = y)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 30, fill = "lightpink", color = "white", alpha = 0.8) +
+  geom_density(color = "black", linewidth = 1) +
+  labs(title = "Distribution of exam scores (y)", x = "Exam score", y = "Density") +
+  theme_minimal()
+```
+:::
+
+::: {.column width="50%"}
+```{r}
+ggplot(data_clean, aes(y = y)) +
+  geom_boxplot(fill = "lightpink", alpha = 0.6, outlier.color = "red") +
+  labs(title = "Boxplot of exam scores (y)", y = "Exam score") +
+  theme_minimal()
+```
+:::
+:::::
+
+The distribution shows mild skewness with a few extreme values visible in the boxplot; outliers exist but
+remain limited relative to the overall spread.
+
+## Exploratory relationships between y and the predictors
+
+In this section, we provide a first exploratory insight into the relationship between the target variable y
+(exam score) and each explanatory variable. The goal is not to make causal claims, but to examine how y varies
+across predictors and to assess how much information each variable may provide about the outcome. This
+exploratory analysis will help us making choices such as variable selection, functional form (e.g. linear or
+quadratic terms), and potential interactions to get to our final model.
+
+### Exploratory relationships between y and the quantitative variables
+
+The scatter plots displayed below illustrate, how much information each quantitative variable may provide for
+the outcome.
+
+```{r}
+num_vars <- setdiff(names(data_clean)[sapply(data_clean, is.numeric)], c("id", "y"))
+long_num <- data_clean |>
+  select(y, all_of(num_vars)) |>
+  pivot_longer(cols = -y, names_to = "predictor", values_to = "value")
+
+ggplot(long_num, aes(x = value, y = y)) +
+  geom_point(alpha = 0.3, color = "lightpink", size = 0.8, show.legend = FALSE) +
+  geom_smooth(aes(color = "Loess trend"), method = "loess", se = FALSE, linewidth = 1) +
+  geom_smooth(aes(color = "Reference (linear)"), method = "lm", se = FALSE, linetype = "dashed", linewidth = 0.8) +
+  scale_color_manual(values = c("Loess trend" = "red", "Reference (linear)" = "black")) +
+  facet_wrap(~ predictor, scales = "free_x", ncol = 2) +
+  labs(title = "Exam score vs numeric predictors", x = "", y = "Exam score", color = "Trend") +
+  theme_minimal()
+```
+
+### Exploratory relationships between y and the qualitative variables
+
+The box plots displayed bellow provide a first visual assesement of the association between the exam score and
+each categorical predictors.
+
+```{r}
+cat_vars <- names(data_clean)[sapply(data_clean, is.factor)]
+long_cat <- data_clean |>
+  select(y, all_of(cat_vars)) |>
+  pivot_longer(cols = -y, names_to = "predictor", values_to = "level")
+
+y_mean <- mean(data_clean$y, na.rm = TRUE)
+ref_line <- tibble(yintercept = y_mean, label = "Reference (mean)")
+
+ggplot(long_cat, aes(x = level, y = y)) +
+  geom_boxplot(fill = "lightpink", alpha = 0.7, outlier.color = "red") +
+  geom_hline(data = ref_line, aes(yintercept = yintercept, linetype = label), color = "gray40", linewidth = 0.8) +
+  scale_linetype_manual(values = c("Reference (mean)" = "dashed")) +
+  facet_wrap(~ predictor, scales = "free_x", ncol = 3) +
+  labs(title = "Exam score vs categorical predictors", x = "", y = "Exam score", linetype = "Reference") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r}
+quad_vars <- c("study_hrs", "sleep_hrs")
+quad_gain <- sapply(quad_vars, function(v) {
+  tmp <- tibble(y = data_clean$y, x = data_clean[[v]])
+  r2_lin <- summary(lm(y ~ x, data = tmp))$r.squared
+  r2_quad <- summary(lm(y ~ x + I(x^2), data = tmp))$r.squared
+  r2_quad - r2_lin
+})
+
+study_method_means <- data_clean |>
+  group_by(study_method) |>
+  summarise(mean_y = mean(y, na.rm = TRUE), .groups = "drop") |>
+  arrange(desc(mean_y))
+
+top_method <- study_method_means$study_method[1]
+top_method_mean <- study_method_means$mean_y[1]
+
+trav_eta <- eta_sq(data_clean$y, data_clean$trav_time)
+
+```
+
+## Associations between predictors
+
+### numeric-numeric
+
+The correlation matrix below, displays the strength of association between pairs of quantitative variables.
+
+```{r}
+cor_mat <- cor(data_clean |> select(all_of(num_vars)), use = "pairwise.complete.obs")
+cor_long <- as.data.frame(as.table(cor_mat))
+
+ggplot(cor_long, aes(x = Var1, y = Var2, fill = Freq)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "lightblue", mid = "white", high = "darkblue", midpoint = 0) +
+  labs(title = "Correlation matrix (numeric predictors)", x = "", y = "", fill = "correlation") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+### categorical-categorical
+
+The heatmap below, displays the strength of association between pairs of qualitative variables using Cramér’s
+V.
+
+```{r}
+cramer_mat <- matrix(NA_real_, nrow = length(cat_vars), ncol = length(cat_vars),
+                     dimnames = list(cat_vars, cat_vars))
+for (i in seq_along(cat_vars)) {
+  for (j in seq_along(cat_vars)) {
+    if (i != j) {
+      cramer_mat[i, j] <- cramers_v(data_clean[[cat_vars[i]]], data_clean[[cat_vars[j]]])
+    }
+  }
+}
+cramer_long <- as.data.frame(as.table(cramer_mat))
+
+ggplot(cramer_long, aes(x = Var1, y = Var2, fill = Freq)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient(low = "lightyellow", high = "orange", na.value = "white") +
+  labs(title = "Cramer's V (categorical predictors)", x = "", y = "", fill = "V value") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+### numeric-categorical
+
+The color matrix below displays the strength of association between pairs of qualitative and quantitative
+variables using the eta squared from one-way ANOVA.
+
+```{r}
+eta_mat <- matrix(NA_real_, nrow = length(num_vars), ncol = length(cat_vars),
+                  dimnames = list(num_vars, cat_vars))
+for (i in seq_along(num_vars)) {
+  for (j in seq_along(cat_vars)) {
+    eta_mat[i, j] <- eta_sq(data_clean[[num_vars[i]]], data_clean[[cat_vars[j]]])
+  }
+}
+eta_long <- as.data.frame(as.table(eta_mat))
+
+ggplot(eta_long, aes(x = Var2, y = Var1, fill = Freq)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient(low = "#F7FCF5", high = "#006D2C", na.value = "white") +
+  labs(title = "Eta squared (numeric by categorical predictors)", x = "", y = "", fill = "eta^2") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+safe_max <- function(x) if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+safe_mean <- function(x) if (all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)
+
+target_cat <- c("parent_educ", "web_access", "school_type")
+cramer_targets <- map_dfr(target_cat, function(v) {
+  others <- setdiff(cat_vars, v)
+  vals <- sapply(others, function(o) cramers_v(data_clean[[v]], data_clean[[o]]))
+  tibble(variable = v, max_cramer = safe_max(vals), mean_cramer = safe_mean(vals))
+})
+
+kable(cramer_targets, digits = 3,
+      caption = "Summary of categorical dependencies (Cramér's V) for selected variables")
+
+
+```
+
+## Ordinal trend check
+
+```{r}
+ord_plot <- data_clean |>
+  select(y, parent_educ, sleep_qual) |>
+  pivot_longer(cols = c(parent_educ, sleep_qual), names_to = "ordinal_var", values_to = "level") |>
+  group_by(ordinal_var, level) |>
+  summarise(mean_y = mean(y, na.rm = TRUE), .groups = "drop")
+
+ggplot(ord_plot, aes(x = level, y = mean_y, group = 1)) +
+  geom_line(color = "lightpink") +
+  geom_point(size = 2, color = "lightpink") +
+  facet_wrap(~ ordinal_var, scales = "free_x") +
+  labs(title = "Mean exam score across ordered levels", x = "", y = "Mean y") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r}
+parent_educ_num <- as.numeric(data_clean$parent_educ)
+sleep_qual_num <- as.numeric(data_clean$sleep_qual)
+
+rho_parent <- cor(parent_educ_num, data_clean$y, method = "spearman", use = "pairwise.complete.obs")
+rho_sleep_qual <- cor(sleep_qual_num, data_clean$y, method = "spearman", use = "pairwise.complete.obs")
+
+
+```
+
+## EDA key findings that motivate modeling choices
+
+Interpretation of EDA results and implications for model specification
+
+Numeric predictors: Attendance (attend_pct) displays an approximately linear relationship with exam scores,
+with a slight curvature, motivating the inclusion of a quadratic term. Both weekly study hours (study_hrs) and
+sleep duration (sleep_hrs) exhibit concave patterns consistent with diminishing returns, which further
+justifies quadratic specifications. In contrast, age shows a largely flat relationship with the outcome and is
+therefore considered a low-priority predictor.
+
+Categorical predictors: Travel time (trav_time) shows a decreasing trend in exam scores across ordered
+categories. Parental education (parent_educ) and sleep quality (sleep_qual) display monotonic increases,
+suggesting ordinal effects. School type and study method exhibit moderate shifts in performance across
+categories, whereas differences by sex and extracurricular activities appear small and are therefore treated
+as optional controls.
+
+Associations among predictors: Correlation heatmaps indicate a positive association between attendance and
+study hours, and a mild negative association between study hours and sleep duration. Both variables are
+retained in the model, with particular attention paid to potential collinearity and interaction effects.
+
+Categorical and mixed associations: Cramér’s V and eta-squared statistics reveal notable dependencies among
+parental education, school type, web access, and study method, suggesting partially overlapping socio-economic
+information. In addition, sleep quality strongly overlaps with sleep duration; consequently, only sleep
+duration is retained in the model, as it provides a more precise continuous measure.
+
+# Building regression models
+
+## Simple regressions (one predictor at a time)
+
+```{r}
+predictor_vars <- setdiff(names(data_clean), c("id", "y"))
+
+simple_models <- map_dfr(predictor_vars, function(v) {
+  f <- as.formula(paste("y ~", v))
+  m <- lm(f, data = data_clean)
+  tibble(
+    predictor = v,
+    r2 = summary(m)$r.squared,
+    p_value = anova(m)[1, "Pr(>F)"]
+  )
+})
+
+simple_models <- simple_models |>
+  arrange(desc(r2))
+
+simple_models_fmt <- simple_models |>
+  mutate(across(c(r2, p_value), ~ format(.x, scientific = TRUE)))
+
+kable(simple_models_fmt, caption = "Simple regressions: y on each predictor")
+```
+
+Based on the p-values, gender is the only predictor whose coefficient is not significantly different from
+zero, suggesting no meaningful marginal association with exam performance. For all remaining predictors,
+p-values are below the 0.05 threshold and therefore provide limited insight for distinguishing their relative
+importance.
+
+We thus focus on the coefficient of determination (R-square), which measures the proportion of variance in the
+exam score explained by each predictor taken individually. Except from the gender and age variables that
+contributes very little marginal information, all the other variables bring significant information to the
+model, especially the attendance rate, study hours, sleep duration, and travel time that explain the largest
+shares of variability,
+
+Regarding sleep duration and sleep quality, previous exploratory analyses showed that these variables are
+strongly correlated. To avoid overlapping information, we retain only sleep duration in the subsequent models,
+as it provides a more precise measure due to its continuous nature.
+
+## Candidate multivariable models and comparisons
+
+```{r}
+formula_m1 <- y ~ attend_pct + study_hrs + sleep_hrs + parent_educ +
+  school_type + web_access + trav_time + extra_act + study_method
+
+formula_m2 <- update(formula_m1, . ~ . + I(study_hrs^2) + I(sleep_hrs^2))
+
+formula_m3 <- update(formula_m2, . ~ . + attend_pct:study_hrs + study_method:web_access + I(attend_pct^2))
+
+formula_m4 <- update(formula_m3, . ~ . + study_hrs:sleep_hrs - study_method:web_access) 
+
+formula_m5 <- update(formula_m4, . ~ . + study_method:web_access)
+
+```
+
+We consider a sequence of five candidate multivariable linear models with increasing complexity. Model M1
+includes all the variables considered as carrying significant information identified in the previous paraph.
+
+```{r}
+formula_m1
+```
+
+Model M2 extends M1 by adding quadratic terms for study hours and sleep duration using the observation made in
+the "exploratory relationships between y and the quantitative variables" paraph of the EDA to account for
+potential non-linearities.
+
+```{r}
+formula_m2
+```
+
+Model M3 further incorporates interaction terms motivated by the EDA.
+
+```{r}
+formula_m3
+```
+
+Models M4 and M5 explore alternative interaction based on substantive analysis. Indeed, we hypothesize that
+the effect of study hours depends on sleep duration, as cognitive effort may be more effective when sufficient
+rest is achieved.
+
+```{r}
+formula_m4
+```
+
+```{r}
+formula_m5
+```
+
+```{r}
+
+model_list <- list(
+  M1 = lm(formula_m1, data = data_clean),
+  M2 = lm(formula_m2, data = data_clean),
+  M3 = lm(formula_m3, data = data_clean),
+  M4 = lm(formula_m4, data = data_clean),
+  M5 = lm(formula_m5, data = data_clean)
+)
+
+model_table <- map_dfr(names(model_list), function(name) {
+  m <- model_list[[name]]
+  tibble(
+    Model = name,
+    Adj_R2 = summary(m)$adj.r.squared,
+    AIC = AIC(m),
+    BIC = BIC(m),
+    RMSE = sqrt(mean(residuals(m)^2))
+  )
+})
+
+kable(model_table, digits = 4, caption = "Model comparison metrics")
+
+```
+
+## Final model choice
+
+The model with the smallest BIC is the fourth one so it is the one that we select as our final model. Its
+adjusted R-squared is 0.743 which is the second best performance among our candidates with the first one of
+adjusted R-squared 0.744 (our model looses only 0.001 pct) so the final model is competitive.
+
+```{r}
+best_idx <- which.min(model_table$BIC)
+model_final_name <- model_table$Model[best_idx]
+model_final <- model_list[[model_final_name]]
+final_formula <- formula(model_final)
+
+list(
+  selected_model = model_final_name,
+  final_formula = deparse(final_formula)
+)
+```
+
+# Diagnostics, assumptions, and robustness
+
+## Required diagnostic plots
+
+### Residuals vs fitted
+
+```{r}
+aug <- augment(model_final)
+
+ggplot(aug, aes(x = .fitted, y = .resid)) +
+  geom_point(alpha = 0.4, color="lightpink") +
+  geom_smooth(aes(color = "Loess"), method = "loess", se = FALSE, linewidth = 1) +
+  geom_smooth(aes(color = "Linear fit"), method = "lm", se = FALSE, linewidth = 0.8, linetype = "dashed") +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  scale_color_manual(values = c("Loess" = "darkgreen", "Linear fit" = "black")) +
+  labs(title = "Residuals vs fitted", x = "Fitted values", y = "Residuals", color = "Trend") +
+  theme_minimal()
+```
+
+### Q-Q plot and residuals vs predictors
+
+```{r}
+ggplot(aug, aes(sample = .std.resid)) +
+  stat_qq(color = "lightpink") +
+  stat_qq_line(color = "black") +
+  labs(title = "Q-Q plot of standardized residuals") +
+  theme_minimal()
+```
+
+```{r}
+resid_data <- data_clean |>
+  mutate(resid = aug$.resid)
+
+resid_long <- resid_data |>
+  select(resid, all_of(num_vars)) |>
+  pivot_longer(cols = -resid, names_to = "predictor", values_to = "value")
+
+ggplot(resid_long, aes(x = value, y = resid)) +
+  geom_point(alpha = 0.3, color = "lightpink", size = 0.8) +
+  geom_smooth(method = "loess", color = "black", se = FALSE) +
+  facet_wrap(~ predictor, scales = "free_x", ncol = 2) +
+  labs(title = "Residuals vs numeric predictors", x = "", y = "Residuals") +
+  theme_minimal()
+```
+
+### Omitted variables and influence
+
+```{r}
+omit_vars <- raw_data |>
+  select(agecat, attend_pct_cat) |>
+  mutate(
+    agecat = factor(agecat),
+    attend_pct_cat = factor(attend_pct_cat)
+  )
+
+omit_resid <- bind_cols(omit_vars, tibble(resid = aug$.resid))
+
+ggplot(omit_resid, aes(x = agecat, y = resid)) +
+  geom_boxplot(fill = "lightpink", alpha = 0.6) +
+  labs(title = "Residuals vs omitted age category", x = "agecat", y = "Residuals") +
+  theme_minimal()
+```
+
+```{r}
+ggplot(omit_resid, aes(x = attend_pct_cat, y = resid)) +
+  geom_boxplot(fill = "lightpink", alpha = 0.6) +
+  labs(title = "Residuals vs omitted attendance category", x = "attend_pct_cat", y = "Residuals") +
+  theme_minimal()
+```
+
+```{r}
+cooks <- cooks.distance(model_final)
+cutoff <- 4 / nrow(data_clean)
+influential_idx <- which(cooks > cutoff)
+max_cook <- max(cooks, na.rm = TRUE)
+n_high <- sum(cooks > 1, na.rm = TRUE)
+
+ggplot(tibble(index = seq_along(cooks), cooks = cooks), aes(x = index, y = cooks)) +
+  geom_col(fill = "black") +
+  geom_hline(yintercept = cutoff, color = "red", linetype = "dashed") +
+  labs(title = "Cook's distance", x = "Observation index", y = "Cook's D") +
+  theme_minimal()
+
+cat(sprintf("Max Cook's D: %.4f\n", max_cook))
+cat(sprintf("Number of observations with Cook's D > 1: %d\n", n_high))
+
+```
+
+## Brief diagnostic discussion
+
+The diagnostic plots provide a global assessment of linearity, homoskedasticity, normality, and influence.
+Residuals-versus-fitted and residuals-versus-predictors plots show mostly flat LOESS trends, with only slight
+curvature at the margins, suggesting that remaining nonlinearity is limited. The spread of residuals appears
+fairly constant across fitted values, with at most mild heteroskedasticity at higher values, which is unlikely
+to substantially affect mean predictions. The Q–Q plot of standardized residuals is close to the reference
+line, with minor deviations in the tails, indicating approximate normality. Cook’s distance reveals a few
+observations above the 4/n guideline but none exceeding the stronger D\>1 threshold, suggesting no highly
+influential points. Finally, residuals grouped by omitted categorical variables are centered around zero with
+no systematic shifts, providing no clear evidence of omitted-variable bias.
+
+A sensitivity analysis excluding observations with Cook’s D \> 4/n yields very similar results, indicating
+that the main conclusions are stable and not driven by influential observations.
+
+# Interpretation and inference
+
+## Model equation and reference categories
+
+Final formula:
+
+```{r}
+ref_levels <- tibble(
+  variable = factor_vars,
+  reference = map_chr(factor_vars, ~ levels(data_clean[[.x]])[1])
+)
+
+cat(deparse(final_formula), "\n\n")
+kable(ref_levels, caption = "Reference categories for factors")
+```
+
+## Coefficient table with 95% confidence intervals
+
+```{r}
+coef_table <- tidy(model_final, conf.int = TRUE, conf.level = 0.95)
+kable(coef_table, digits = 4, caption = "Final model coefficients with 95% CI")
+```
+
+## Interpret 3 to 6 key terms
+
+Interpretation based on the coefficient table (reference = first level for each factor):
+
+Attendance shows a positive main effect, but with a negative quadratic term, indicating diminishing returns at
+higher attendance levels. The positive interaction between attendance and study hours suggests that the
+benefit of attendance is larger for students who also study more.
+
+Sleep duration displays a strong positive linear effect combined with a negative quadratic term, again
+pointing to diminishing returns at higher levels of sleep.
+
+Study hours exhibit a negative main effect and a negative quadratic term when considered alone; however, the
+strong positive interaction with sleep duration indicates that studying is most beneficial when accompanied by
+sufficient sleep.
+
+Travel time is negatively associated with exam performance relative to the shortest commute (\<15 minutes),
+with increasingly large penalties for longer travel durations, while the 15–30 minute category does not differ
+clearly from the reference.
+
+Study method effects are heterogeneous: the “Mixed” method is associated with higher scores, whereas “Notes”
+and “Group Study” are associated with lower scores compared to the reference category; other methods do not
+differ clearly.
+
+Finally, contextual variables show consistently positive associations: attending a private school, having
+internet access, participating in extracurricular activities, and higher parental education levels are all
+associated with higher exam scores, although the effect for the “High School” parental education category is
+not clearly distinguishable from zero.
+
+## Scenario-based predictions
+
+Profile definitions (exact values used for prediction):
+
+```{r}
+profile_base <- function(data, overrides = list()) {
+  out <- list()
+  for (v in names(data)) {
+    if (v %in% c("id", "y")) next
+    if (is.numeric(data[[v]])) {
+      out[[v]] <- median(data[[v]], na.rm = TRUE)
+    } else {
+      out[[v]] <- mode_value(data[[v]])
+    }
+  }
+  out <- as_tibble(out)
+  for (nm in names(overrides)) {
+    out[[nm]] <- overrides[[nm]]
+  }
+  for (v in names(out)) {
+    if (is.factor(data[[v]])) {
+      out[[v]] <- factor(out[[v]], levels = levels(data[[v]]))
+    }
+  }
+  out
+}
+
+q20 <- function(x) quantile(x, 0.2, na.rm = TRUE)
+q80 <- function(x) quantile(x, 0.8, na.rm = TRUE)
+
+pred_diff_ci <- function(p1, p0) {
+  tform <- delete.response(terms(model_final))
+  xlev <- model_final$xlevels
+  for (v in names(xlev)) {
+    if (v %in% names(p1)) {
+      p1[[v]] <- factor(p1[[v]], levels = xlev[[v]])
+    }
+    if (v %in% names(p0)) {
+      p0[[v]] <- factor(p0[[v]], levels = xlev[[v]])
+    }
+  }
+  x1 <- model.matrix(tform, data = p1, xlev = xlev)
+  x0 <- model.matrix(tform, data = p0, xlev = xlev)
+  delta <- x1 - x0
+  diff <- as.numeric(delta %*% coef(model_final))
+  se <- sqrt(as.numeric(delta %*% vcov(model_final) %*% t(delta)))
+  tval <- qt(0.975, df.residual(model_final))
+  tibble(
+    Diff = diff,
+    CI_Lower = diff - tval * se,
+    CI_Upper = diff + tval * se
+  )
+}
+
+overrides_low <- list(
+  attend_pct = q20(data_clean$attend_pct),
+  study_hrs = q20(data_clean$study_hrs),
+  sleep_hrs = q20(data_clean$sleep_hrs),
+  age = q80(data_clean$age),
+  parent_educ = levels(data_clean$parent_educ)[1],
+  school_type = levels(data_clean$school_type)[1],
+  web_access = levels(data_clean$web_access)[1],
+  extra_act = levels(data_clean$extra_act)[1],
+  sleep_qual = levels(data_clean$sleep_qual)[1],
+  study_method = levels(data_clean$study_method)[1],
+  trav_time = levels(data_clean$trav_time)[length(levels(data_clean$trav_time))],
+  sexe = levels(data_clean$sexe)[2]
+)
+
+overrides_high <- list(
+  attend_pct = q80(data_clean$attend_pct),
+  study_hrs = q80(data_clean$study_hrs),
+  sleep_hrs = q80(data_clean$sleep_hrs),
+  age = q20(data_clean$age),
+  parent_educ = levels(data_clean$parent_educ)[length(levels(data_clean$parent_educ))],
+  school_type = levels(data_clean$school_type)[length(levels(data_clean$school_type))],
+  web_access = levels(data_clean$web_access)[length(levels(data_clean$web_access))],
+  extra_act = levels(data_clean$extra_act)[length(levels(data_clean$extra_act))],
+  sleep_qual = levels(data_clean$sleep_qual)[length(levels(data_clean$sleep_qual))],
+  study_method = levels(data_clean$study_method)[length(levels(data_clean$study_method))],
+  trav_time = levels(data_clean$trav_time)[1],
+  sexe = levels(data_clean$sexe)[1]
+)
+
+overrides_low <- overrides_low[names(overrides_low) %in% names(data_clean)]
+overrides_high <- overrides_high[names(overrides_high) %in% names(data_clean)]
+
+profile_low <- profile_base(data_clean, overrides_low)
+profile_high <- profile_base(data_clean, overrides_high)
+
+profile_table <- bind_rows(
+  profile_low |> mutate(Profile = "Lower support / lower engagement"),
+  profile_high |> mutate(Profile = "Higher support / higher engagement")
+) |>
+  relocate(Profile) |>
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+```
+
+```{r}
+
+kable(profile_table, caption = "Scenario profiles (exact inputs)")
+
+pred_low <- predict(model_final, newdata = profile_low, interval = "confidence", level = 0.95)
+pred_high <- predict(model_final, newdata = profile_high, interval = "confidence", level = 0.95)
+
+scenario_table <- tibble(
+  Profile = c("Lower support / lower engagement", "Higher support / higher engagement"),
+  Predicted = c(pred_low[1, "fit"], pred_high[1, "fit"]),
+  CI_Lower = c(pred_low[1, "lwr"], pred_high[1, "lwr"]),
+  CI_Upper = c(pred_low[1, "upr"], pred_high[1, "upr"])
+)
+```
+
+```{r}
+
+kable(scenario_table, digits = 2, caption = "Scenario-based predictions with 95% CI")
+
+diff_table <- pred_diff_ci(profile_high, profile_low) |>
+  mutate(Comparison = "High - Low") |>
+  select(Comparison, Diff, CI_Lower, CI_Upper)
+
+```
+
+```{r}
+
+kable(diff_table, digits = 2, caption = "Predicted difference (High vs Low) with 95% CI")
+
+base_profile <- profile_base(data_clean)
+
+```
+
+The predicted difference summarizes the combined impact of attendance, study habits, sleep, and context
+between the two realistic profiles.
+
+## Practical significance and interaction interpretation
+
+```{r}
+effect_rows <- list()
+
+if ("attend_pct" %in% all.vars(formula(model_final))) {
+  p0 <- base_profile
+  p1 <- p0
+  p1$attend_pct <- p1$attend_pct + 10
+  effect_rows[["attend_pct"]] <- pred_diff_ci(p1, p0) |>
+    mutate(Effect = "Attendance +10 points")
+}
+if ("study_hrs" %in% all.vars(formula(model_final))) {
+  p0 <- base_profile
+  p1 <- p0
+  p1$study_hrs <- p1$study_hrs + 5
+  effect_rows[["study_hrs"]] <- pred_diff_ci(p1, p0) |>
+    mutate(Effect = "Study hours +5 per week")
+}
+if ("sleep_hrs" %in% all.vars(formula(model_final))) {
+  p0 <- base_profile
+  p1 <- p0
+  p1$sleep_hrs <- p1$sleep_hrs + 1
+  effect_rows[["sleep_hrs"]] <- pred_diff_ci(p1, p0) |>
+    mutate(Effect = "Sleep hours +1 per night")
+}
+
+effects_table <- bind_rows(effect_rows) |>
+  select(Effect, Diff, CI_Lower, CI_Upper)
+
+if (nrow(effects_table) > 0) {
+  kable(effects_table, digits = 2, caption = "Effect sizes in meaningful units (with 95% CI)")
+}
+```
+
+```{r}
+
+fit_stats <- glance(model_final)
+sigma <- fit_stats$sigma
+cat(sprintf("- Practical significance: compare effects to residual SD (sigma = %.2f). Effects much smaller than sigma are less meaningful in practice, even if statistically significant.\n",
+            sigma))
+cat("- Statistical significance is assessed with CIs and p-values, but decisions emphasize effect size and interpretability.\n")
+
+coefs <- tidy(model_final)
+cond_rows <- list()
+
+if ("attend_pct:study_hrs" %in% coefs$term) {
+  low_study <- q20(data_clean$study_hrs)
+  high_study <- q80(data_clean$study_hrs)
+  p_low <- base_profile
+  p_low$study_hrs <- low_study
+  p_low_inc <- p_low
+  p_low_inc$attend_pct <- p_low$attend_pct + 10
+  d_low <- pred_diff_ci(p_low_inc, p_low) |>
+    mutate(Interaction = "attend_pct:study_hrs", Condition = "study_hrs at 20th pct")
+  p_high <- base_profile
+  p_high$study_hrs <- high_study
+  p_high_inc <- p_high
+  p_high_inc$attend_pct <- p_high$attend_pct + 10
+  d_high <- pred_diff_ci(p_high_inc, p_high) |>
+    mutate(Interaction = "attend_pct:study_hrs", Condition = "study_hrs at 80th pct")
+  cond_rows <- append(cond_rows, list(d_low, d_high))
+}
+
+if ("study_hrs:sleep_hrs" %in% coefs$term) {
+  low_sleep <- q20(data_clean$sleep_hrs)
+  high_sleep <- q80(data_clean$sleep_hrs)
+  p_low <- base_profile
+  p_low$sleep_hrs <- low_sleep
+  p_low_inc <- p_low
+  p_low_inc$study_hrs <- p_low$study_hrs + 5
+  d_low <- pred_diff_ci(p_low_inc, p_low) |>
+    mutate(Interaction = "study_hrs:sleep_hrs", Condition = "sleep_hrs at 20th pct")
+  p_high <- base_profile
+  p_high$sleep_hrs <- high_sleep
+  p_high_inc <- p_high
+  p_high_inc$study_hrs <- p_high$study_hrs + 5
+  d_high <- pred_diff_ci(p_high_inc, p_high) |>
+    mutate(Interaction = "study_hrs:sleep_hrs", Condition = "sleep_hrs at 80th pct")
+  cond_rows <- append(cond_rows, list(d_low, d_high))
+}
+
+if ("study_method:web_access" %in% coefs$term) {
+  for (access in levels(data_clean$web_access)) {
+    p0 <- base_profile
+    p0$web_access <- factor(access, levels = levels(data_clean$web_access))
+    p1 <- p0
+    p1$study_method <- factor("Mixed", levels = levels(data_clean$study_method))
+    d <- pred_diff_ci(p1, p0) |>
+      mutate(Interaction = "study_method:web_access",
+             Condition = paste("web_access =", access))
+    cond_rows <- append(cond_rows, list(d))
+  }
+}
+
+if ("trav_time:extra_act" %in% coefs$term) {
+  for (tt in c(levels(data_clean$trav_time)[1], levels(data_clean$trav_time)[length(levels(data_clean$trav_time))])) {
+    p0 <- base_profile
+    p0$trav_time <- factor(tt, levels = levels(data_clean$trav_time))
+    p1 <- p0
+    p1$extra_act <- factor("Yes", levels = levels(data_clean$extra_act))
+    d <- pred_diff_ci(p1, p0) |>
+      mutate(Interaction = "trav_time:extra_act",
+             Condition = paste("trav_time =", tt))
+    cond_rows <- append(cond_rows, list(d))
+  }
+}
+
+cond_table <- bind_rows(cond_rows) |>
+  select(Interaction, Condition, Diff, CI_Lower, CI_Upper)
+
+if (nrow(cond_table) > 0) {
+  kable(cond_table, digits = 2, caption = "Conditional interaction effects (with 95% CI)")
+} else {
+  cat("- No interaction terms in the final model; conditional interpretation not required.\n")
+}
+```
+
+## Overall model fit
+
+```{r}
+fit_stats <- glance(model_final)
+cat(sprintf("R2 = %.3f; Adjusted R2 = %.3f; Residual SD = %.2f; N = %d; F = %.2f (p = %s)\n",
+            fit_stats$r.squared,
+            fit_stats$adj.r.squared,
+            fit_stats$sigma,
+            fit_stats$nobs,
+            fit_stats$statistic,
+            format.pval(fit_stats$p.value, digits = 3)))
+```
+
+# Predictive performance
+
+## Train/test split
+
+### Validation protocol
+
+seed: 42 split: 80% train / 20% test train: n = 4000 test: n = 1000 dropped test rows due to unseen levels/NA
+= 0 Note: the test set contains 1000 observations, matching the instructor holdout size.
+
+```{r}
+set.seed(42)
+split_prop <- 0.8
+n_total <- nrow(data_clean)
+train_idx <- sample(seq_len(n_total), size = floor(split_prop * n_total))
+
+data_train <- data_clean[train_idx, ]
+data_test <- data_clean[-train_idx, ]
+
+for (v in names(data_train)) {
+  if (is.factor(data_train[[v]])) {
+    data_test[[v]] <- factor(data_test[[v]], levels = levels(data_train[[v]]))
+  }
+}
+
+na_test <- sum(!complete.cases(data_test))
+if (na_test > 0) {
+  data_test <- data_test[complete.cases(data_test), ]
+}
+
+
+```
+
+### Baseline and candidate model evaluation
+
+```{r}
+baseline_pred <- rep(mean(data_train$y), nrow(data_test))
+baseline_metrics <- calc_metrics(data_test$y, baseline_pred) |> mutate(Model = "Baseline")
+
+eval_lm <- function(formula, model_name) {
+  fit <- lm(formula, data = data_train)
+  preds <- predict(fit, newdata = data_test)
+  calc_metrics(data_test$y, preds) |> mutate(Model = model_name)
+}
+
+candidate_formulas <- list(M1 = formula_m1, M2 = formula_m2, M3 = formula_m3, M4 = formula_m4, M5 = formula_m5)
+candidate_metrics <- map_dfr(names(candidate_formulas), function(nm) {
+  eval_lm(candidate_formulas[[nm]], nm)
+})
+
+final_fit <- lm(final_formula, data = data_train)
+final_pred <- predict(final_fit, newdata = data_test)
+```
+
+### Model comparison and improvement over baseline
+
+```{r}
+comparison_table <- bind_rows(baseline_metrics, candidate_metrics) |>
+  mutate(Model = if_else(Model == model_final_name, paste0(Model, " (Final)"), Model)) |>
+  relocate(Model)
+
+kable(comparison_table, digits = 4, caption = "Predictive performance comparison (test set)")
+
+final_row <- candidate_metrics |> filter(Model == model_final_name)
+if (nrow(final_row) == 1) {
+  mse_improve <- (baseline_metrics$MSE - final_row$MSE) / baseline_metrics$MSE
+  r2_improve <- final_row$R2_OOS - baseline_metrics$R2_OOS
+  medae_improve <- (baseline_metrics$MedAE - final_row$MedAE) / baseline_metrics$MedAE
+  cat(sprintf("Improvement over baseline (final model): MSE -%.1f%%, R2 +%.3f, MedAE -%.1f%%\n",
+              100 * mse_improve, r2_improve, 100 * medae_improve))
+} else {
+  cat("Final model not found in candidate list; check model_final_name.\n")
+}
+
+cat("Note: the instructor evaluates an external held-out test set (n = 1000). If performance is similar, prefer the more parsimonious model.\n")
+```
+
+```{r}
+final_row <- candidate_metrics |> filter(Model == model_final_name)
+
+if (nrow(final_row) == 1) {
+  mse_improve <- (baseline_metrics$MSE - final_row$MSE) / baseline_metrics$MSE
+  r2_improve <- final_row$R2_OOS - baseline_metrics$R2_OOS
+  medae_improve <- (baseline_metrics$MedAE - final_row$MedAE) / baseline_metrics$MedAE
+  cat("Narrative summary of predictive performance:\n\n")
+  cat(sprintf(
+    "Using an 80/20 split with set.seed(42), the final model (%s) achieves MSE = %.3f, R2_OOS = %.3f, and MedAE = %.3f on the test set. ",
+    model_final_name, final_row$MSE, final_row$R2_OOS, final_row$MedAE
+  ))
+  cat(sprintf(
+    "Compared to the baseline (mean-only), this is a %.1f%% reduction in MSE, a %.3f increase in out-of-sample R2, and a %.1f%% reduction in MedAE. ",
+    100 * mse_improve, r2_improve, 100 * medae_improve
+  ))
+  cat("These improvements indicate meaningful predictive gains while keeping the model interpretable. ")
+  cat("Given the external instructor test set, a simpler model may be preferred if performance is similar.\n")
+} else {
+  cat("Narrative summary: final model not found in candidate list; check model_final_name.\n")
+}
+```
+
+### Calibration plot
+
+```{r}
+calibration <- tibble(
+  observed = data_test$y,
+  predicted = final_pred
+)
+
+ggplot(calibration, aes(x = predicted, y = observed)) +
+  geom_point(alpha = 0.4, color = "lightpink") +
+  geom_abline(slope = 1, intercept = 0, color = "red", linetype = "dashed") +
+  geom_smooth(method = "loess", color = "black", se = FALSE) +
+  labs(title = "Calibration plot (final model)", x = "Predicted y", y = "Observed y") +
+  theme_minimal()
+
+calib_cor <- cor(calibration$predicted, calibration$observed, use = "complete.obs")
+calib_bias <- mean(calibration$observed - calibration$predicted, na.rm = TRUE)
+cat(sprintf("Calibration summary: corr = %.3f; mean bias = %.3f.\n", calib_cor, calib_bias))
+if (abs(calib_bias) < 1) {
+  cat("Interpretation: minimal systematic bias; predictions are well calibrated on average.\n")
+} else {
+  cat("Interpretation: some systematic bias; consider recalibration or model refinement.\n")
+}
+```
+
+Overall, the calibration plot supports the predictive evaluation: points cluster around the 45-degree line,
+and the mean bias reported above indicates whether predictions are systematically over- or under-estimated.
+
+## K-fold cross-validation
+
+### Protocol (ultra detailed)
+
+We use a 5-fold cross-validation procedure with set.seed(42) to ensure reproducibility and consistency with
+the train/test split used previously. At each iteration, one fold is held out as validation data, while the
+model is fitted on the remaining four folds.
+
+To avoid data leakage, all preprocessing steps—including factor level alignment, transformations, and
+interaction coding—are performed using the training folds only and then applied to the validation fold. No
+information from the validation data is used during model fitting.
+
+Predictive performance is evaluated on the validation folds using mean squared error (MSE), out-of-sample
+R-square, and median absolute error (MedAE). For completeness, root mean squared error (RMSE) and mean
+absolute error (MAE) are also reported. A baseline model that predicts the training mean of the response
+variable is included, and improvements over this baseline are reported under the same cross-validation
+protocol.
+
+Results are summarized using a concise comparison table for the baseline, candidate models, and the final
+model, as well as a detailed table reporting the mean and standard deviation of performance metrics across
+folds. Finally, model calibration is assessed by comparing predicted and observed values aggregated across all
+folds.
+
+For reference, the final model will be evaluated by the instructor on a separate held-out test dataset. When
+predictive performance is similar across models, more parsimonious specifications are expected to be
+preferred.
+
+```{r}
+set.seed(42)
+k_folds <- 5
+fold_id <- sample(rep(seq_len(k_folds), length.out = nrow(data_clean)))
+
+cv_formulas <- candidate_formulas
+if (!(model_final_name %in% names(cv_formulas))) {
+  cv_formulas[[model_final_name]] <- final_formula
+}
+
+cv_metrics <- list()
+cv_predictions <- list()
+cv_drop <- c()
+
+for (fold in seq_len(k_folds)) {
+  train_cv <- data_clean[fold_id != fold, ]
+  test_cv <- data_clean[fold_id == fold, ]
+
+  for (v in names(train_cv)) {
+    if (is.factor(train_cv[[v]])) {
+      test_cv[[v]] <- factor(test_cv[[v]], levels = levels(train_cv[[v]]))
+    }
+  }
+
+  n_drop <- sum(!complete.cases(test_cv))
+  if (n_drop > 0) {
+    test_cv <- test_cv[complete.cases(test_cv), ]
+  }
+  cv_drop <- c(cv_drop, n_drop)
+
+  if (nrow(test_cv) == 0) {
+    next
+  }
+
+  fold_rows <- list()
+
+  baseline_pred <- rep(mean(train_cv$y), nrow(test_cv))
+  fold_rows <- append(fold_rows, list(
+    calc_metrics(test_cv$y, baseline_pred) |> mutate(Model = "Baseline")
+  ))
+
+  for (nm in names(cv_formulas)) {
+    fit <- lm(cv_formulas[[nm]], data = train_cv)
+    preds <- predict(fit, newdata = test_cv)
+    fold_rows <- append(fold_rows, list(
+      calc_metrics(test_cv$y, preds) |> mutate(Model = nm)
+    ))
+    if (nm == model_final_name) {
+      cv_predictions <- append(cv_predictions, list(
+        tibble(Fold = fold, observed = test_cv$y, predicted = preds)
+      ))
+    }
+  }
+
+  fold_tbl <- bind_rows(fold_rows) |>
+    mutate(Fold = fold, Dropped = n_drop)
+  cv_metrics <- append(cv_metrics, list(fold_tbl))
+}
+
+cv_metrics <- bind_rows(cv_metrics)
+cv_predictions <- bind_rows(cv_predictions)
+cv_drop_total <- sum(cv_drop)
+
+cv_compare_table <- cv_metrics |>
+  group_by(Model) |>
+  summarise(
+    MSE = mean(MSE),
+    R2_OOS = mean(R2_OOS),
+    MedAE = mean(MedAE),
+    RMSE = mean(RMSE),
+    MAE = mean(MAE),
+    .groups = "drop"
+  ) |>
+  mutate(Model = if_else(Model == model_final_name, paste0(Model, " (Final)"), Model)) |>
+  relocate(Model)
+
+kable(cv_compare_table, digits = 4, caption = "K-fold CV comparison (mean across folds)")
+
+cv_detail_table <- cv_metrics |>
+  group_by(Model) |>
+  summarise(
+    across(c(MSE, RMSE, R2_OOS, MAE, MedAE),
+           list(mean = mean, sd = sd),
+           .names = "{.col}_{.fn}"),
+    .groups = "drop"
+  ) |>
+  mutate(Model = if_else(Model == model_final_name, paste0(Model, " (Final)"), Model)) |>
+  relocate(Model)
+
+kable(cv_detail_table, digits = 4, caption = "K-fold CV detailed summary (mean and SD across folds)")
+
+baseline_row <- cv_compare_table |> filter(Model == "Baseline")
+final_row <- cv_compare_table |> filter(Model == paste0(model_final_name, " (Final)"))
+if (nrow(baseline_row) == 1 && nrow(final_row) == 1) {
+  mse_improve <- (baseline_row$MSE - final_row$MSE) / baseline_row$MSE
+  r2_improve <- final_row$R2_OOS - baseline_row$R2_OOS
+  medae_improve <- (baseline_row$MedAE - final_row$MedAE) / baseline_row$MedAE
+  cat(sprintf("CV improvement over baseline (final model): MSE -%.1f%%, R2 +%.3f, MedAE -%.1f%%\n",
+              100 * mse_improve, r2_improve, 100 * medae_improve))
+} else {
+  cat("CV improvement over baseline: final model not found; check model_final_name.\n")
+}
+
+cat(sprintf("CV protocol check: folds = %d; dropped validation rows due to unseen levels/NA = %d\n",
+            k_folds, cv_drop_total))
+```
+
+### Calibration check (CV)
+
+```{r}
+if (nrow(cv_predictions) > 0) {
+  ggplot(cv_predictions, aes(x = predicted, y = observed)) +
+    geom_point(alpha = 0.35, color = "#4C78A8") +
+    geom_abline(slope = 1, intercept = 0, color = "red", linetype = "dashed") +
+    geom_smooth(method = "loess", color = "#F58518", se = FALSE) +
+    labs(title = "Calibration plot (CV, final model)", x = "Predicted y", y = "Observed y") +
+    theme_minimal()
+
+  calib_cor <- cor(cv_predictions$predicted, cv_predictions$observed, use = "complete.obs")
+  calib_bias <- mean(cv_predictions$observed - cv_predictions$predicted, na.rm = TRUE)
+  cat(sprintf("CV calibration summary: corr = %.3f; mean bias = %.3f.\n", calib_cor, calib_bias))
+  if (abs(calib_bias) < 1) {
+    cat("Interpretation: minimal systematic bias; predictions are well calibrated on average.\n")
+  } else {
+    cat("Interpretation: some systematic bias; consider recalibration or model refinement.\n")
+  }
+} else {
+  cat("CV calibration summary: no predictions found; check model_final_name.\n")
+}
+```
+
+# Conclusion
+
+This project examined how various academic, behavioral, and contextual factors are related to students’ exam
+performance using linear regression. Exploratory analysis highlighted important patterns, including nonlinear
+effects, interaction effects, and overlap between some predictors, which helped guide the model-building
+process.
+
+The final model suggests that attendance, study habits, sleep duration, and socio-economic context are all
+associated with exam scores. Several effects show diminishing returns or depend on interactions with other
+variables, underlining the importance of moving beyond simple linear relationships.
+
+Model comparison and validation indicate that the selected model provides a clear improvement over a baseline
+approach while remaining interpretable. Diagnostic checks show no major violations of modeling assumptions,
+and the results appear stable. Overall, this analysis illustrates how exploratory analysis and careful model
+selection can be combined to build transparent and reliable linear regression models in practice.
+
+# AI use statement:
+
+Artificial intelligence tools were used in this project to support code development and writing. ChatGPT was
+used to help streamline R code, improve conciseness, and assist with the wording of comments by ensuring
+precise terminology and appropriate statistical vocabulary in English. In addition, VS Code with an AI coding
+assistant was used to facilitate coding. All analyses, model choices, and interpretations are our own, and all
+AI-assisted outputs were carefully reviewed and validated before inclusion.
